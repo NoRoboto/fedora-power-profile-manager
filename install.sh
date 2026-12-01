@@ -30,13 +30,15 @@ python3 -c 'import PyQt6' >/dev/null 2>&1 || {
     printf 'PyQt6 is missing. Install it with: sudo dnf install python3-pyqt6\n' >&2
     exit 1
 }
-command -v nvidia-smi >/dev/null || { printf 'nvidia-smi or the NVIDIA driver is missing.\n' >&2; exit 1; }
 [[ -x /usr/local/bin/ryzenadj ]] || command -v ryzenadj >/dev/null \
     || { printf 'ryzenadj is missing.\n' >&2; exit 1; }
 
 install -o root -g root -m 0755 \
     "${PROJECT_DIR}/workstation-power-profile-helper" \
     /usr/local/sbin/workstation-power-profile-helper
+install -o root -g root -m 0755 \
+    "${PROJECT_DIR}/workstation-gpu" \
+    /usr/local/bin/workstation-gpu
 install -o root -g root -m 0755 \
     "${PROJECT_DIR}/power_profile_gui.py" \
     /usr/local/bin/workstation-power-profile-gui
@@ -66,7 +68,7 @@ if [[ ! -r /var/lib/workstation-power-profile/stock.env ]]; then
     /usr/local/sbin/workstation-power-profile-helper capture-defaults
 fi
 
-sudoers_line="${TARGET_USER} ALL=(root) NOPASSWD: /usr/local/sbin/workstation-power-profile-helper quiet, /usr/local/sbin/workstation-power-profile-helper eco, /usr/local/sbin/workstation-power-profile-helper balanced, /usr/local/sbin/workstation-power-profile-helper cpu-focus, /usr/local/sbin/workstation-power-profile-helper cpu-max, /usr/local/sbin/workstation-power-profile-helper ai, /usr/local/sbin/workstation-power-profile-helper custom *, /usr/local/sbin/workstation-power-profile-helper max"
+sudoers_line="${TARGET_USER} ALL=(root) NOPASSWD: /usr/local/sbin/workstation-power-profile-helper quiet, /usr/local/sbin/workstation-power-profile-helper eco, /usr/local/sbin/workstation-power-profile-helper balanced, /usr/local/sbin/workstation-power-profile-helper cpu-focus, /usr/local/sbin/workstation-power-profile-helper cpu-max, /usr/local/sbin/workstation-power-profile-helper ai, /usr/local/sbin/workstation-power-profile-helper custom *, /usr/local/sbin/workstation-power-profile-helper max, /usr/local/sbin/workstation-power-profile-helper cpu *, /usr/local/sbin/workstation-power-profile-helper gpu *, /usr/local/sbin/workstation-power-profile-helper gpu-clock auto, /usr/local/sbin/workstation-power-profile-helper gpu-clock min"
 SUDOERS_TEMP="$(mktemp)"
 printf '%s\n' "${sudoers_line}" >"${SUDOERS_TEMP}"
 visudo -cf "${SUDOERS_TEMP}" >/dev/null

@@ -109,7 +109,7 @@ record_sample() {
 
 publish() {
     local cpu_watts="$1" gpu_watts="?" gpu_display="?"
-    if gpu_output="$(/usr/bin/nvidia-smi -i 0 --query-gpu=power.draw --format=csv,noheader,nounits 2>/dev/null)"; then
+    if gpu_output="$(/usr/local/bin/workstation-gpu draw 2>/dev/null)"; then
         gpu_watts="$(/usr/bin/awk 'NR == 1 { printf "%.3f", $1 }' <<<"${gpu_output}")"
         gpu_display="$(/usr/bin/awk -v watts="${gpu_watts}" 'BEGIN { printf "%.0f", watts }')"
     fi

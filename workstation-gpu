@@ -1,0 +1,126 @@
+#!/usr/bin/bash
+# GPU power backend shared by the helper, the metrics service, the panel, and the GUI.
+#   query      -> name|draw_w|limit_w|min_w|max_w
+#   draw       -> current draw in watts
+#   set WATTS  -> apply a power limit (root)
+#   clock      -> mode|min_mhz|max_mhz, where mode is auto or min (AMD only)
+#   clock MODE -> auto, or min to pin the core clock at its lowest level (root)
+set -uo pipefail
+export LC_ALL=C
+
+readonly NVIDIA_SMI=/usr/bin/nvidia-smi
+
+fail() {
+    printf 'Error: %s\n' "$*" >&2
+    exit 1
+}
+
+nvidia_ready() {
+    [[ -x ${NVIDIA_SMI} ]] && "${NVIDIA_SMI}" -L >/dev/null 2>&1
+}
+
+amd_hwmon() {
+    local dir
+    for dir in /sys/class/drm/card*/device/hwmon/hwmon*; do
+        # Integrated Radeon graphics load amdgpu too, but publish no power cap.
+        [[ -r ${dir}/power1_cap_max && $(<"${dir}/name") == amdgpu ]] || continue
+        printf '%s\n' "${dir}"
+        return 0
+    done
+    return 1
+}
+
+watts() {
+    awk -v microwatts="$(<"$1")" 'BEGIN { printf "%.2f", microwatts / 1000000 }'
+}
+
+amd_draw() {
+    local file
+    for file in "$1/power1_average" "$1/power1_input"; do
+        [[ -r ${file} ]] || continue
+        watts "${file}"
+        return 0
+    done
+    return 1
+}
+
+amd_name() {
+    local slot name
+    slot="$(basename "$(readlink -f "$1/device")")"
+    name="$(lspci -mm -s "${slot}" 2>/dev/null | awk -F '"' 'NR == 1 { print $6 }')"
+    # "Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]" -> the marketing name in brackets.
+    [[ ${name} =~ \[(.+)\] ]] && name="${BASH_REMATCH[1]}"
+    printf '%s' "${name:-Unknown GPU}"
+}
+
+# An NVIDIA card with a working driver wins, which keeps the original behaviour.
+if nvidia_ready; then
+    backend=nvidia
+elif hwmon="$(amd_hwmon)"; then
+    backend=amd
+else
+    fail "no NVIDIA or AMD GPU with an adjustable power limit was found."
+fi
+
+case "${1:-}" in
+    query)
+        if [[ ${backend} == nvidia ]]; then
+            "${NVIDIA_SMI}" -i 0 \
+                --query-gpu=name,power.draw,power.limit,power.min_limit,power.max_limit \
+                --format=csv,noheader,nounits \
+                | awk -F ', *' 'NR == 1 { printf "%s|%s|%s|%s|%s\n", $1, $2, $3, $4, $5 }'
+        else
+            printf '%s|%s|%s|%s|%s\n' "$(amd_name "${hwmon}")" "$(amd_draw "${hwmon}")" \
+                "$(watts "${hwmon}/power1_cap")" "$(watts "${hwmon}/power1_cap_min")" \
+                "$(watts "${hwmon}/power1_cap_max")"
+        fi
+        ;;
+    draw)
+        if [[ ${backend} == nvidia ]]; then
+            "${NVIDIA_SMI}" -i 0 --query-gpu=power.draw --format=csv,noheader,nounits | head -n1
+        else
+            amd_draw "${hwmon}" || fail "the AMD GPU does not report its power draw."
+            printf '\n'
+        fi
+        ;;
+    set)
+        [[ ${2:-} =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "usage: set WATTS"
+        if [[ ${backend} == nvidia ]]; then
+            "${NVIDIA_SMI}" -i 0 -pl "$2"
+        else
+            awk -v watts="$2" 'BEGIN { printf "%.0f\n", watts * 1000000 }' >"${hwmon}/power1_cap" \
+                || fail "amdgpu rejected a ${2} W power cap."
+        fi
+        ;;
+    clock)
+        [[ ${backend} == amd ]] || fail "the clock selector is only available on AMD GPUs."
+        device="${hwmon}/device"
+        level_file="${device}/power_dpm_force_performance_level"
+        case "${2:-}" in
+            "")
+                # The middle pp_dpm_sclk row is the live frequency, not a selectable level.
+                [[ $(<"${level_file}") == manual ]] && mode=min || mode=auto
+                awk -v mode="${mode}" '
+                    { sub(/Mhz/, "", $2) }
+                    NR == 1 { minimum = $2 }
+                    { maximum = $2 }
+                    END { printf "%s|%s|%s\n", mode, minimum, maximum }
+                ' "${device}/pp_dpm_sclk"
+                ;;
+            auto)
+                printf 'auto\n' >"${level_file}" || fail "amdgpu rejected automatic clock control."
+                ;;
+            min)
+                # Only the core clock is pinned; forcing the memory clock low can blank displays.
+                printf 'manual\n' >"${level_file}" && printf '0\n' >"${device}/pp_dpm_sclk" \
+                    || fail "amdgpu rejected the minimum core clock."
+                ;;
+            *)
+                fail "usage: clock [auto|min]"
+                ;;
+        esac
+        ;;
+    *)
+        fail "usage: workstation-gpu query | draw | set WATTS | clock [auto|min]"
+        ;;
+esac

@@ -1,6 +1,6 @@
 # Fedora Power Profile Manager
 
-Controls power limits for Ryzen CPUs and NVIDIA GPUs on KDE Plasma. It includes preset and custom profiles, live panel readings, and minute-level energy logging.
+Controls power limits for Ryzen CPUs and NVIDIA or AMD Radeon GPUs on KDE Plasma. The GPU is detected automatically; a working NVIDIA driver takes priority over a Radeon card. It includes preset and custom profiles, live panel readings, and minute-level energy logging.
 
 ![Workstation power manager screenshot](docs/workstation-power-profiles.png)
 

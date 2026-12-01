@@ -11,15 +11,21 @@ fail() {
 
 [[ ${EUID} -eq 0 ]] || fail "this helper must run as root through sudo or systemd."
 
-NVIDIA_SMI="$(command -v nvidia-smi || true)"
+readonly GPU_TOOL=/usr/local/bin/workstation-gpu
 if [[ -x /usr/local/bin/ryzenadj ]]; then
     RYZENADJ=/usr/local/bin/ryzenadj
 else
     RYZENADJ="$(command -v ryzenadj || true)"
 fi
-[[ -n ${NVIDIA_SMI} ]] || fail "nvidia-smi is not installed."
 [[ -n ${RYZENADJ} ]] || fail "ryzenadj is not installed or is not in PATH."
-"${NVIDIA_SMI}" -L >/dev/null 2>&1 || fail "the NVIDIA driver is not loaded or is not responding."
+
+gpu_range() {
+    local info
+    info="$("${GPU_TOOL}" query 2>&1)" || fail "${info#Error: }"
+    IFS='|' read -r _ _ _ GPU_MIN GPU_MAX <<<"${info}"
+    [[ ${GPU_MIN} =~ ^[0-9]+([.][0-9]+)?$ && ${GPU_MAX} =~ ^[0-9]+([.][0-9]+)?$ ]] \
+        || fail "the GPU does not publish an adjustable power-limit range."
+}
 
 capture_stock() {
     local info stapm fast slow
@@ -65,34 +71,52 @@ capture_stock() {
         "${stapm}" "${fast}" "${slow}"
 }
 
-apply_limits() {
-    local gpu_watts="$1" cpu_milliwatts="$2"
-    local output limits gpu_min gpu_max effective_gpu
+set_cpu() {
+    local output
+    output="$(${RYZENADJ} --stapm-limit="$1" --fast-limit="$1" --slow-limit="$1" 2>&1)" \
+        || fail "ryzenadj rejected the CPU limit: ${output}"
+}
 
-    limits="$(${NVIDIA_SMI} -i 0 \
-        --query-gpu=power.min_limit,power.max_limit \
-        --format=csv,noheader,nounits 2>/dev/null | head -n1)"
-    IFS=',' read -r gpu_min gpu_max <<<"${limits}"
-    gpu_min="${gpu_min//[[:space:]]/}"
-    gpu_max="${gpu_max//[[:space:]]/}"
-    [[ ${gpu_min} =~ ^[0-9]+([.][0-9]+)?$ && ${gpu_max} =~ ^[0-9]+([.][0-9]+)?$ ]] \
-        || fail "the GPU does not publish an adjustable power-limit range."
-    effective_gpu="$(awk -v requested="${gpu_watts}" -v minimum="${gpu_min}" -v maximum="${gpu_max}" \
-        'BEGIN {
-            if (requested < minimum) requested=minimum
-            if (requested > maximum) requested=maximum
-            printf "%.2f", requested
-        }')"
-
+set_cpu_stock() {
+    local output
+    [[ -r ${STOCK_FILE} ]] || fail "stock CPU limits are missing; run capture-defaults after rebooting."
+    # File is root-owned, mode 0600, and contains only assignments generated above.
+    source "${STOCK_FILE}"
+    [[ ${STOCK_STAPM:-} =~ ^[0-9]+$ && ${STOCK_FAST:-} =~ ^[0-9]+$ && ${STOCK_SLOW:-} =~ ^[0-9]+$ ]] \
+        || fail "${STOCK_FILE} contains invalid values."
     output="$(${RYZENADJ} \
-        --stapm-limit="${cpu_milliwatts}" \
-        --fast-limit="${cpu_milliwatts}" \
-        --slow-limit="${cpu_milliwatts}" 2>&1)" \
-        || fail "ryzenadj failed; the GPU was not changed: ${output}"
+        --stapm-limit="${STOCK_STAPM}" \
+        --fast-limit="${STOCK_FAST}" \
+        --slow-limit="${STOCK_SLOW}" 2>&1)" \
+        || fail "ryzenadj could not restore stock CPU limits: ${output}"
+    # Some CPU families (Dragon Range) reject this bias; the limits above are what matter.
+    "${RYZENADJ}" --max-performance >/dev/null 2>&1 || true
+}
 
-    output="$(${NVIDIA_SMI} -i 0 -pl "${effective_gpu}" 2>&1)" \
-        || fail "CPU limits were applied, but nvidia-smi rejected ${effective_gpu} W: ${output}"
-    EFFECTIVE_GPU="${effective_gpu}"
+# Accepts watts, min, or max. Watts are clamped to the range the card publishes.
+set_gpu() {
+    local output
+    gpu_range
+    case "$1" in
+        min) EFFECTIVE_GPU="${GPU_MIN}" ;;
+        max) EFFECTIVE_GPU="${GPU_MAX}" ;;
+        *)
+            EFFECTIVE_GPU="$(awk -v requested="$1" -v minimum="${GPU_MIN}" -v maximum="${GPU_MAX}" \
+                'BEGIN {
+                    if (requested < minimum) requested=minimum
+                    if (requested > maximum) requested=maximum
+                    printf "%.2f", requested
+                }')"
+            ;;
+    esac
+    output="$("${GPU_TOOL}" set "${EFFECTIVE_GPU}" 2>&1)" \
+        || fail "the GPU rejected ${EFFECTIVE_GPU} W: ${output}"
+}
+
+apply_limits() {
+    gpu_range  # Fail before touching the CPU when no GPU can be limited.
+    set_cpu "$2"
+    set_gpu "$1"
 }
 
 case "${1:-}" in
@@ -133,25 +157,36 @@ case "${1:-}" in
         apply_limits "$2" "$(( $3 * 1000 ))"
         printf 'Custom profile applied: GPU %s W, CPU %s W.\n' "${EFFECTIVE_GPU}" "$3"
         ;;
+    gpu-clock)
+        [[ ${2:-} == auto || ${2:-} == min ]] || fail "usage: gpu-clock auto|min"
+        output="$("${GPU_TOOL}" clock "$2" 2>&1)" || fail "${output#Error: }"
+        printf 'GPU clock set to %s.\n' "$2"
+        ;;
+    cpu)
+        [[ $# -eq 2 ]] || fail "usage: cpu WATTS|stock"
+        if [[ $2 == stock ]]; then
+            set_cpu_stock
+            printf 'CPU restored to saved stock limits.\n'
+        else
+            [[ $2 =~ ^[0-9]+$ ]] && (( $2 >= 10 && $2 <= 75 )) \
+                || fail "CPU limit must be between 10 and 75 W."
+            set_cpu "$(( $2 * 1000 ))"
+            printf 'CPU limit set to %s W.\n' "$2"
+        fi
+        ;;
+    gpu)
+        [[ $# -eq 2 && $2 =~ ^(min|max|[0-9]+)$ ]] || fail "usage: gpu WATTS|min|max"
+        set_gpu "$2"
+        printf 'GPU limit set to %s W.\n' "${EFFECTIVE_GPU}"
+        ;;
     max)
-        [[ -r ${STOCK_FILE} ]] || fail "stock CPU limits are missing; run capture-defaults after rebooting."
-        # File is root-owned, mode 0600, and contains only assignments generated above.
-        source "${STOCK_FILE}"
-        [[ ${STOCK_STAPM:-} =~ ^[0-9]+$ && ${STOCK_FAST:-} =~ ^[0-9]+$ && ${STOCK_SLOW:-} =~ ^[0-9]+$ ]] \
-            || fail "${STOCK_FILE} contains invalid values."
-        gpu_max="$(${NVIDIA_SMI} -i 0 --query-gpu=power.max_limit --format=csv,noheader,nounits 2>/dev/null | head -n1)"
-        gpu_max="${gpu_max//[[:space:]]/}"
-        [[ ${gpu_max} =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "could not query the GPU maximum power limit."
-        output="$(${RYZENADJ} --max-performance \
-            --stapm-limit="${STOCK_STAPM}" \
-            --fast-limit="${STOCK_FAST}" \
-            --slow-limit="${STOCK_SLOW}" 2>&1)" \
-            || fail "ryzenadj could not restore stock CPU limits: ${output}"
-        output="$(${NVIDIA_SMI} -i 0 -pl "${gpu_max}" 2>&1)" \
-            || fail "CPU limits were restored, but nvidia-smi rejected ${gpu_max} W: ${output}"
-        printf 'Max Performance applied: GPU %s W; CPU restored to saved stock limits.\n' "${gpu_max}"
+        set_cpu_stock
+        set_gpu max
+        # Radeon only: release a pinned core clock. It is a no-op failure on NVIDIA.
+        "${GPU_TOOL}" clock auto >/dev/null 2>&1 || true
+        printf 'Max Performance applied: GPU %s W; CPU restored to saved stock limits.\n' "${EFFECTIVE_GPU}"
         ;;
     *)
-        fail "invalid profile. Use quiet, eco, balanced, cpu-focus, cpu-max, ai, custom, max, or capture-defaults."
+        fail "invalid profile. Use quiet, eco, balanced, cpu-focus, cpu-max, ai, custom, max, cpu, gpu, gpu-clock, or capture-defaults."
         ;;
 esac

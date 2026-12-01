@@ -10,7 +10,7 @@ if [[ -r /run/workstation-power-profile/metrics ]]; then
     else
         printf '%s\n' "${metrics}"
     fi
-elif output="$(/usr/bin/nvidia-smi -i 0 --query-gpu=power.draw --format=csv,noheader,nounits 2>/dev/null)"; then
+elif output="$(/usr/local/bin/workstation-gpu draw 2>/dev/null)"; then
     /usr/bin/awk 'NR == 1 { printf "GPU %.0f W\n", $1 }' <<<"${output}"
 else
     printf 'CPU ? W  GPU ? W\n'
